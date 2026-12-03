@@ -23,6 +23,10 @@
 # Android cross-build on Linux is taken for Linux; its architecture check only knows aarch64 and x86_64, so 32-bit ARM falls back to
 # x86_64 with a warning; muse_deps has prebuilt archives for linux, macos and windows only. Expect configure to stop early. That is the point.
 #
+# v2 (after run 1): the Qt install prints aqt's module lists and falls back module by module, the Qt tools get their execute bit back
+# (armv7 qt-cmake failed with exit 126), a kit check fails early with the missing piece named, the Qt cache key is v2 (v1 held a kit
+# without ShaderTools), and setup-java is v5.
+#
 # Put this file at .github/workflows/android-probe.yml in the fork. It is a workflow, so commit it by hand, not from a tarball.
 name: Android probe
 
@@ -87,7 +91,7 @@ jobs:
 
       # Qt 6.11 documents JDK 21.
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -114,7 +118,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: qt
-          key: qt-${{ inputs.qt_version }}-${{ matrix.abi }}-v1
+          key: qt-${{ inputs.qt_version }}-${{ matrix.abi }}-v2
 
       - name: Install Qt (host kit and Android kit)
         if: steps.qtcache.outputs.cache-hit != 'true'
@@ -129,24 +133,29 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           aqt version
 
-          # The modules Audacity's BUILDING.md lists (Qt 5 Compatibility, Shader Tools, Network Authorization). Anything aqt does not offer
-          # for this kit is skipped with a warning, so a renamed module does not stop the run before it has shown anything.
+          # The modules Audacity's BUILDING.md lists (Qt 5 Compatibility, Shader Tools, Network Authorization). Run 1 skipped all three
+          # because the module list came back empty, and Audacity then stopped at "ShaderTools not found". The lists are now printed, an
+          # empty list means "try them all", and a failed install falls back to one module at a time with the real aqt error on screen.
           want="qt5compat qtshadertools qtnetworkauth"
-          pick() {
-            local avail="$1" out="" m
+          echo "--- aqt module list, host"
+          aqt list-qt linux desktop --modules "$QT_VERSION" linux_gcc_64 || true
+          echo "--- aqt module list, Android"
+          aqt list-qt linux android --modules "$QT_VERSION" "$KIT" || true
+
+          install_qt() {
+            local target="$1" arch="$2" m
+            # shellcheck disable=SC2086 # $want is a list of module names on purpose
+            if aqt install-qt linux "$target" "$QT_VERSION" "$arch" -O "$QT_ROOT" -m $want; then return 0; fi
+            echo "::warning::aqt failed with modules for $target $arch; retrying without them, then one module at a time" >&2
+            aqt install-qt linux "$target" "$QT_VERSION" "$arch" -O "$QT_ROOT"
             for m in $want; do
-              if echo "$avail" | tr -s ' \n' '\n' | grep -qx "$m"; then out="$out $m"; else echo "::warning::Qt module $m not offered by aqt for this kit" >&2; fi
+              aqt install-qt linux "$target" "$QT_VERSION" "$arch" -O "$QT_ROOT" -m "$m" || echo "::warning::module $m could not be installed for $target $arch" >&2
             done
-            echo "$out"
           }
-          avail_host="$(aqt list-qt linux desktop --modules "$QT_VERSION" linux_gcc_64 2>/dev/null || true)"
-          avail_android="$(aqt list-qt linux android --modules "$QT_VERSION" "$KIT" 2>/dev/null || true)"
-          HM="$(pick "$avail_host")"
-          AM="$(pick "$avail_android")"
 
           # Cross-compiling Qt for Android needs the host Qt of the same version next to it (moc, rcc, qsb and friends).
-          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$QT_ROOT" ${HM:+-m $HM}
-          aqt install-qt linux android "$QT_VERSION" "$KIT" -O "$QT_ROOT" ${AM:+-m $AM}
+          install_qt desktop linux_gcc_64
+          install_qt android "$KIT"
 
       - name: Locate Qt
         run: |
@@ -160,6 +169,28 @@ jobs:
             echo "QT_CMAKE=$QT_ROOT/$QT_VERSION/$KIT/bin/qt-cmake"
           } >> "$GITHUB_ENV"
           ls "$QT_ROOT/$QT_VERSION"
+
+      # Run 1: qt-cmake of the armv7 kit came out of aqt without its execute bit (exit 126, Permission denied; the arm64 kit was fine).
+      # Cheap to make certain for both kits, and it also covers a cache restore.
+      - name: Make the Qt tools executable
+        run: |
+          for d in "$QT_ROOT/$QT_VERSION/$QT_KIT" "$QT_HOST"; do
+            chmod -R a+x "$d/bin" "$d/libexec" 2>/dev/null || true
+          done
+          ls -l "$QT_CMAKE"
+
+      # Fail here, with the missing piece named, instead of a minute later inside Audacity's configure.
+      - name: Check the Qt kit
+        run: |
+          ok=1
+          for c in Core Gui Quick QuickControls2 Svg Xml Network Widgets ShaderTools Core5Compat; do
+            f="$QT_ROOT/$QT_VERSION/$QT_KIT/lib/cmake/Qt6$c/Qt6${c}Config.cmake"
+            if [ -f "$f" ]; then echo "ok       Qt6$c"; else echo "::error::Qt6$c is missing from the $QT_KIT kit ($f)"; ok=0; fi
+          done
+          # Only needed when the cloud module is on (it is off in this probe), so a warning is enough.
+          if [ -f "$QT_ROOT/$QT_VERSION/$QT_KIT/lib/cmake/Qt6NetworkAuth/Qt6NetworkAuthConfig.cmake" ]; then echo "ok       Qt6NetworkAuth"; else echo "::warning::Qt6NetworkAuth is not in the $QT_KIT kit (only needed with the cloud module)"; fi
+          if [ -x "$QT_HOST/bin/qsb" ]; then echo "ok       host qsb"; else echo "::error::host qsb is missing ($QT_HOST/bin/qsb)"; ok=0; fi
+          [ "$ok" = 1 ]
 
       # A throwaway key, kept in the cache so a later APK installs over the earlier one on the phone (same reason as Tower of Babylon).
       - name: Restore the debug key
