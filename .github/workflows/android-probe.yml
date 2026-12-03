@@ -1,0 +1,358 @@
+# Brought to u by MidManStudio
+#
+# Android probe for the Audacity fork. Manual only.
+#
+# This does NOT promise an APK. It tries to configure (and, if asked, build) Audacity for Android and tells you, on the run's summary page,
+# exactly where it stops, so every run shows the next blocker instead of a guess. Open the Actions tab, choose "Android probe", Run workflow.
+#
+# What it does per ABI (one job each, they do not stop each other):
+#   1. Installs JDK 21, Android SDK 36 / build-tools 36.0.0, NDK r27c (= 27.2.12479018) and Qt for the ABI, plus the Linux host Qt that
+#      cross-compiling needs. These are the versions Qt 6.11 documents for Android. Your Tower of Babylon workflow uses the same setup actions.
+#   2. Optional sanity build: a 20-line Qt Quick app for the same ABI. If this passes, Qt + NDK + SDK work and any later failure is Audacity's
+#      own. The sanity APK is attached, so an armeabi-v7a one tells you whether Qt Quick even starts on the A13.
+#   3. Configures Audacity with the Android Qt toolchain. A few modules are switched off to keep the first probe small (cloud, Muse Hub,
+#      usage info, VST, Nyquist, crash reporter, updater, unity build, ccache, tests). That is a scope cut for probing, not the final config.
+#   4. Optional build: runs ninja with "keep going", so one run lists many errors instead of the first one only.
+#   5. Writes a summary: step results, the first CMake errors with context, and a static report of what the source tree says about
+#      platforms (read from the checkout, not from the build).
+#
+# ABI: a Galaxy A13 installs only armeabi-v7a (docs/android.md in Tower of Babylon). "both" runs armeabi-v7a (the phone) and arm64-v8a
+# (shows how far the port gets on a 64-bit target, which is the easier one).
+#
+# Known before the first run (read from the source, see the static report): Muse detects the platform from the HOST system name, so an
+# Android cross-build on Linux is taken for Linux; its architecture check only knows aarch64 and x86_64, so 32-bit ARM falls back to
+# x86_64 with a warning; muse_deps has prebuilt archives for linux, macos and windows only. Expect configure to stop early. That is the point.
+#
+# Put this file at .github/workflows/android-probe.yml in the fork. It is a workflow, so commit it by hand, not from a tarball.
+name: Android probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "ABI to try (armeabi-v7a is what a Galaxy A13 installs; arm64-v8a is the easier 64-bit target)"
+        type: choice
+        default: "both"
+        options: ["both", "armeabi-v7a", "arm64-v8a"]
+      qt_version:
+        description: "Qt version to install (Audacity wants 6.10 or newer; its BUILDING.md names 6.11)"
+        type: string
+        default: "6.11.0"
+      sanity:
+        description: "First build a tiny Qt Quick app for the same ABI, to prove Qt, NDK and SDK work without Audacity"
+        type: choice
+        default: "on"
+        options: ["on", "off"]
+      build:
+        description: "If configure succeeds, also run the build (keeps going past errors and lists the first ones)"
+        type: choice
+        default: "off"
+        options: ["off", "on"]
+
+env:
+  # Qt 6.11 is built against NDK 27.2.12479018, which nttld/setup-ndk calls r27c.
+  NDK_VERSION: r27c
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: ${{ fromJSON(inputs.abi == 'both' && '["armeabi-v7a","arm64-v8a"]' || format('["{0}"]', inputs.abi)) }}
+    env:
+      ABI: ${{ matrix.abi }}
+      QT_VERSION: ${{ inputs.qt_version }}
+      QT_ROOT: ${{ github.workspace }}/qt
+      LOGS: ${{ github.workspace }}/logs
+    steps:
+      # The muse and muse_deps submodules hold the platform detection and the dependency recipes; without them nothing configures.
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
+          mkdir -p "$LOGS"
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build cmake p7zip-full python3-pip \
+            libgl1-mesa-dev libegl1 libxkbcommon-x11-0 libxcb-cursor0 libfontconfig1 libdbus-1-3 libglib2.0-0
+
+      # Qt 6.11 documents JDK 21.
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Qt 6.11 documents platform android-36 and build-tools 36.0.0.
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools build-tools;36.0.0 platforms;android-36"
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          link-to-sdk: true
+
+      - name: Export NDK path
+        run: echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+
+      # The Qt download is the slow part; both the Android kit and the host kit live under ./qt and are cached per ABI.
+      - name: Restore the Qt cache
+        id: qtcache
+        uses: actions/cache@v4
+        with:
+          path: qt
+          key: qt-${{ inputs.qt_version }}-${{ matrix.abi }}-v1
+
+      - name: Install Qt (host kit and Android kit)
+        if: steps.qtcache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          case "$ABI" in
+            armeabi-v7a) KIT=android_armv7 ;;
+            arm64-v8a)   KIT=android_arm64_v8a ;;
+            *) echo "unknown ABI $ABI"; exit 1 ;;
+          esac
+          python3 -m pip install --user aqtinstall
+          export PATH="$HOME/.local/bin:$PATH"
+          aqt version
+
+          # The modules Audacity's BUILDING.md lists (Qt 5 Compatibility, Shader Tools, Network Authorization). Anything aqt does not offer
+          # for this kit is skipped with a warning, so a renamed module does not stop the run before it has shown anything.
+          want="qt5compat qtshadertools qtnetworkauth"
+          pick() {
+            local avail="$1" out="" m
+            for m in $want; do
+              if echo "$avail" | tr -s ' \n' '\n' | grep -qx "$m"; then out="$out $m"; else echo "::warning::Qt module $m not offered by aqt for this kit" >&2; fi
+            done
+            echo "$out"
+          }
+          avail_host="$(aqt list-qt linux desktop --modules "$QT_VERSION" linux_gcc_64 2>/dev/null || true)"
+          avail_android="$(aqt list-qt linux android --modules "$QT_VERSION" "$KIT" 2>/dev/null || true)"
+          HM="$(pick "$avail_host")"
+          AM="$(pick "$avail_android")"
+
+          # Cross-compiling Qt for Android needs the host Qt of the same version next to it (moc, rcc, qsb and friends).
+          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$QT_ROOT" ${HM:+-m $HM}
+          aqt install-qt linux android "$QT_VERSION" "$KIT" -O "$QT_ROOT" ${AM:+-m $AM}
+
+      - name: Locate Qt
+        run: |
+          case "$ABI" in
+            armeabi-v7a) KIT=android_armv7 ;;
+            arm64-v8a)   KIT=android_arm64_v8a ;;
+          esac
+          {
+            echo "QT_KIT=$KIT"
+            echo "QT_HOST=$QT_ROOT/$QT_VERSION/gcc_64"
+            echo "QT_CMAKE=$QT_ROOT/$QT_VERSION/$KIT/bin/qt-cmake"
+          } >> "$GITHUB_ENV"
+          ls "$QT_ROOT/$QT_VERSION"
+
+      # A throwaway key, kept in the cache so a later APK installs over the earlier one on the phone (same reason as Tower of Babylon).
+      - name: Restore the debug key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: audacity-android-debug-keystore-v1
+
+      - name: Versions
+        run: |
+          java -version
+          cmake --version | head -1
+          ninja --version
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          echo "QT_KIT=$QT_KIT"
+          "$QT_CMAKE" --version | head -1 || true
+          git rev-parse HEAD
+          git submodule status
+
+      # Qt Quick hello world for the same ABI. Fails alone, never stops the Audacity steps below.
+      - name: Sanity build (tiny Qt Quick app)
+        if: inputs.sanity == 'on'
+        continue-on-error: true
+        run: |
+          set +e
+          S="$RUNNER_TEMP/qtsanity"
+          mkdir -p "$S" && cd "$S"
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.24)
+          project(qtsanity LANGUAGES CXX)
+          find_package(Qt6 6.10 REQUIRED COMPONENTS Core Gui Quick)
+          qt_standard_project_setup(REQUIRES 6.10)
+          qt_add_executable(qtsanity main.cpp)
+          qt_add_qml_module(qtsanity URI Sanity VERSION 1.0 QML_FILES Main.qml)
+          target_link_libraries(qtsanity PRIVATE Qt6::Core Qt6::Gui Qt6::Quick)
+          EOF
+          cat > main.cpp <<'EOF'
+          #include <QGuiApplication>
+          #include <QQmlApplicationEngine>
+          int main(int argc, char *argv[])
+          {
+              QGuiApplication app(argc, argv);
+              QQmlApplicationEngine engine;
+              engine.loadFromModule("Sanity", "Main");
+              return app.exec();
+          }
+          EOF
+          cat > Main.qml <<'EOF'
+          import QtQuick
+          Window {
+              visible: true
+              width: 360
+              height: 640
+              Text { anchors.centerIn: parent; text: "Qt ok" }
+          }
+          EOF
+          {
+            "$QT_CMAKE" -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DQT_HOST_PATH="$QT_HOST" -DANDROID_SDK_ROOT="$ANDROID_HOME" -DANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
+            && cmake --build build --target apk
+          } 2>&1 | tee "$LOGS/sanity-$ABI.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$LOGS/sanity-$ABI.rc"
+          mkdir -p "$GITHUB_WORKSPACE/sanity-apk"
+          find build -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/sanity-apk/qt-sanity-$ABI.apk" \; 2>/dev/null
+          exit "$rc"
+
+      # The probe. Configure may fail, and the summary below says where. The module switches are the scope cut named in the header.
+      - name: Configure Audacity for Android
+        id: configure
+        continue-on-error: true
+        run: |
+          set +e
+          "$QT_CMAKE" -S . -B "build/probe-$ABI" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQT_HOST_PATH="$QT_HOST" \
+            -DANDROID_SDK_ROOT="$ANDROID_HOME" \
+            -DANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
+            -DMUSE_COMPILE_USE_UNITY=OFF \
+            -DMUSE_COMPILE_USE_CCACHE=OFF \
+            -DMUSE_ENABLE_UNIT_TESTS=OFF \
+            -DAU_BUILD_CLOUD_AUDIOCOM=OFF \
+            -DAU_BUILD_MUSEHUB_MODULE=OFF \
+            -DAU_BUILD_USAGEINFO_MODULE=OFF \
+            -DAU_MODULE_EFFECTS_VST=OFF \
+            -DAU_MODULE_EFFECTS_NYQUIST=OFF \
+            -DMUSE_MODULE_DIAGNOSTICS_CRASHPAD_CLIENT=OFF \
+            -DMUSE_MODULE_UPDATE=OFF \
+            2>&1 | tee "$LOGS/configure-$ABI.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$LOGS/configure-$ABI.rc"
+          exit "$rc"
+
+      # Only when asked, and only when configure got through. "-k 0" keeps ninja going so one run lists many errors.
+      - name: Build Audacity (keep going)
+        if: inputs.build == 'on' && steps.configure.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set +e
+          cmake --build "build/probe-$ABI" -- -k 0 2>&1 | tee "$LOGS/build-$ABI.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$LOGS/build-$ABI.rc"
+          exit "$rc"
+
+      - name: Summary
+        if: always()
+        run: |
+          rc_of() { if [ -f "$LOGS/$1-$ABI.rc" ]; then if [ "$(cat "$LOGS/$1-$ABI.rc")" = "0" ]; then echo "passed"; else echo "FAILED (exit $(cat "$LOGS/$1-$ABI.rc"))"; fi; else echo "not run"; fi; }
+          CLOG="$LOGS/configure-$ABI.log"
+          {
+            echo "## Android probe: $ABI"
+            echo
+            echo "Qt $QT_VERSION, kit \`$QT_KIT\`, NDK $NDK_VERSION, run $GITHUB_RUN_NUMBER"
+            echo
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| Sanity Qt Quick app | $(rc_of sanity) |"
+            echo "| Configure Audacity | $(rc_of configure) |"
+            echo "| Build Audacity | $(rc_of build) |"
+            echo
+            if [ -f "$CLOG" ]; then
+              echo "### What configure detected"
+              echo '```'
+              grep -n -E "Detected CPU Architecture|Qt version:|Architecture could not be detected|Unsupported platform|Using x86_64 as a fallback" "$CLOG" | head -20 || true
+              echo '```'
+              echo "### First CMake error, with context"
+              echo '```'
+              grep -n -m1 -A14 "CMake Error" "$CLOG" || echo "(no CMake Error line)"
+              echo '```'
+              echo "### Other errors and warnings (first 25)"
+              echo '```'
+              grep -n -E "CMake Warning|CMake Error|Could NOT find|Could not find|FATAL_ERROR" "$CLOG" | head -25 || true
+              echo '```'
+            fi
+            if [ -f "$LOGS/build-$ABI.log" ]; then
+              echo "### First build errors"
+              echo '```'
+              grep -n -E "error:|FAILED:|undefined reference|fatal error" "$LOGS/build-$ABI.log" | head -30 || true
+              echo '```'
+            fi
+            if [ -f "$LOGS/sanity-$ABI.log" ] && [ "$(cat "$LOGS/sanity-$ABI.rc" 2>/dev/null)" != "0" ]; then
+              echo "### Sanity build: last 25 lines"
+              echo '```'
+              tail -25 "$LOGS/sanity-$ABI.log"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Read from the checkout, not from the build: what the source tree says about platforms, so you can see the blockers even when
+      # configure dies before printing them.
+      - name: Static report (what the source tree says)
+        if: always()
+        run: |
+          PI="$(find . -name GetPlatformInfo.cmake -not -path './build/*' | head -1)"
+          {
+            echo "### Static report"
+            echo
+            echo "Platform detection (\`$PI\`):"
+            echo '```'
+            grep -n -E "CMAKE_HOST_SYSTEM_NAME|set\(OS_IS_|ARCH_IS_|Unsupported platform|we only have binaries" "$PI" || true
+            echo '```'
+            echo "Prebuilt dependency archives by OS and CPU (muse_deps/prebuilt.lock):"
+            echo '```'
+            awk '$1 !~ /^#/ && NF>=4 {print $3, $4}' muse_deps/prebuilt.lock | sort | uniq -c
+            echo '```'
+            echo "PortAudio recipe, per-OS arguments:"
+            echo '```'
+            grep -n "BD_OS" muse_deps/recipes/portaudio/spec.cmake || true
+            echo '```'
+            echo "PortMixer backends (thirdparty/portmixer/src):"
+            echo '```'
+            ls thirdparty/portmixer/src
+            echo '```'
+            echo "Files in au3 that include wx headers: $(grep -rIl -E '#include [<\"]wx/' au3 2>/dev/null | wc -l)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-probe-${{ matrix.abi }}-logs
+          path: |
+            logs/
+            build/probe-*/CMakeFiles/CMakeConfigureLog.yaml
+            build/probe-*/CMakeFiles/CMakeError.log
+            build/probe-*/CMakeFiles/CMakeOutput.log
+          if-no-files-found: ignore
+
+      - name: Upload sanity APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qt-sanity-apk-${{ matrix.abi }}
+          path: sanity-apk/*.apk
+          if-no-files-found: ignore
