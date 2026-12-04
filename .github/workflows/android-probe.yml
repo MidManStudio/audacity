@@ -27,6 +27,14 @@
 # (armv7 qt-cmake failed with exit 126), a kit check fails early with the missing piece named, the Qt cache key is v2 (v1 held a kit
 # without ShaderTools), and setup-java is v5.
 #
+# v3 (after run 2): both ABIs now get past Qt and stop at "Qt6DBus not found". Muse reads the HOST system name, so the Android cross-build is
+# taken for Linux and Linux asks for DBus. v3 tells Muse the platform up front (PLATFORM_DETECTED and OS_IS_ANDROID on the command line, no
+# change to the muse submodule), and makes muse_deps rebuild every library from source for Android instead of fetching Linux binaries
+# (LIB_OS=linux with LIB_ARCH=android-<abi>: the prebuilt lookup finds nothing, so it builds; the NDK toolchain reaches those builds through the
+# CMAKE_TOOLCHAIN_FILE environment variable, because muse_deps forwards only the compiler paths). New first step after the NDK: build the 20 libraries
+# Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
+# Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
+#
 # Put this file at .github/workflows/android-probe.yml in the fork. It is a workflow, so commit it by hand, not from a tarball.
 name: Android probe
 
@@ -44,6 +52,11 @@ on:
         default: "6.11.0"
       sanity:
         description: "First build a tiny Qt Quick app for the same ABI, to prove Qt, NDK and SDK work without Audacity"
+        type: choice
+        default: "on"
+        options: ["on", "off"]
+      deps:
+        description: "Before configuring, build the libraries Audacity needs for Android one by one and list which fail (takes a while, cached after)"
         type: choice
         default: "on"
         options: ["on", "off"]
@@ -70,6 +83,8 @@ jobs:
       QT_VERSION: ${{ inputs.qt_version }}
       QT_ROOT: ${{ github.workspace }}/qt
       LOGS: ${{ github.workspace }}/logs
+      EXTDEPS_CACHE: ${{ github.workspace }}/deps-cache
+      DEPS_ROOT: ${{ github.workspace }}/build/probe-${{ matrix.abi }}/_deps
     steps:
       # The muse and muse_deps submodules hold the platform detection and the dependency recipes; without them nothing configures.
       - uses: actions/checkout@v4
@@ -86,7 +101,7 @@ jobs:
       - name: Install host packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build cmake p7zip-full python3-pip \
+          sudo apt-get install -y --no-install-recommends ninja-build cmake p7zip-full python3-pip patchelf \
             libgl1-mesa-dev libegl1 libxkbcommon-x11-0 libxcb-cursor0 libfontconfig1 libdbus-1-3 libglib2.0-0
 
       # Qt 6.11 documents JDK 21.
@@ -111,6 +126,93 @@ jobs:
 
       - name: Export NDK path
         run: echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+
+      # Toolchain file for the dependency builds only. muse_deps configures each library with a plain "cmake -S -B" and forwards just the compiler
+      # paths, so without this every library would be built for the runner (x86_64 Linux) and not for Android. CMake reads the
+      # CMAKE_TOOLCHAIN_FILE environment variable when no -D is given, so exporting it for the steps below is enough and the submodule stays untouched.
+      # Android 9 (API 28) is the floor Qt 6.8 documented; a library built for 28 runs on anything newer, and the A13 runs Android 12 or later.
+      - name: Toolchain file for the dependency builds
+        run: |
+          T="$RUNNER_TEMP/android-deps-toolchain.cmake"
+          cat > "$T" <<EOF
+          set(ANDROID_ABI "$ABI")
+          set(ANDROID_PLATFORM "android-28")
+          set(ANDROID_STL "c++_shared")
+          include("$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake")
+          EOF
+          echo "DEPS_TOOLCHAIN=$T" >> "$GITHUB_ENV"
+          cat "$T"
+
+      # Built libraries are kept per ABI. muse_deps stamps each one with its recipe signature, so a changed recipe rebuilds only that library.
+      - name: Restore the dependency cache
+        if: inputs.deps == 'on'
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps-cache
+            build/probe-${{ matrix.abi }}/_deps
+          key: deps-${{ matrix.abi }}-${{ hashFiles('muse_deps/recipes/**') }}-v1
+
+      # The 20 libraries the manifest asks for (openssl and libcurl only with AU_USE_LIBCURL, which is off). Each one runs through muse_deps' own
+      # build_dep in its own cmake process, so one failure does not stop the next, and a library whose own dependency failed is skipped
+      # and named. The install folders match what the Audacity configure expects, so it reuses whatever built.
+      - name: Build the dependencies for Android (one by one)
+        if: inputs.deps == 'on'
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p "$DEPS_ROOT" "$EXTDEPS_CACHE" "$LOGS"
+          cat > "$RUNNER_TEMP/one_dep.cmake" <<'EOF'
+          # Builds one muse_deps recipe the way muse_deps itself does (build_dep), so a failure here is the one the real configure would hit.
+          cmake_minimum_required(VERSION 3.25)
+          foreach(_v REPO DEP OS ARCH ROOT CACHE)
+            if(NOT DEFINED ${_v})
+              message(FATAL_ERROR "one_dep.cmake: -D${_v}=... is required")
+            endif()
+          endforeach()
+          set(_recipes "${REPO}/muse_deps/recipes")
+          include("${REPO}/muse_deps/buildtools/build_dependency.cmake")
+          include("${_recipes}/${DEP}/spec.cmake")
+          include("${_recipes}/${DEP}/meta.cmake")
+          set(_prefixes "")
+          foreach(_d ${DEP_DEPENDS})
+            list(APPEND _prefixes "${ROOT}/${_d}")
+          endforeach()
+          build_dep(NAME ${DEP} RECIPE_DIR "${_recipes}/${DEP}" OS ${OS} ARCH ${ARCH} CONFIG RelWithDebInfo
+                    WORK "${ROOT}/${DEP}/work" INSTALL_DIR "${ROOT}/${DEP}" CACHE "${CACHE}"
+                    DEPENDS_PREFIXES "${_prefixes}" STATIC "${DEP_STATIC}")
+          message(STATUS "[probe] ${DEP}: built")
+          EOF
+          declare -A NEEDS=( [libpng]="zlib" [vorbis]="ogg" [flac]="ogg" [opusfile]="ogg opus" [libsndfile]="ogg vorbis flac opus" [libid3tag]="zlib" )
+          ORDER="${DEPS_ORDER:-zlib expat ogg opus libpng vorbis flac opusfile libsndfile libid3tag lame mpg123 wavpack twolame sqlite soxr soundtouch sbsms portaudio wxwidgets}"
+          TSV="$LOGS/deps-$ABI.tsv"
+          : > "$TSV"
+          declare -A FAILED=()
+          for d in $ORDER; do
+            skip=""
+            for n in ${NEEDS[$d]}; do [ -n "${FAILED[$n]:-}" ] && skip="$skip $n"; done
+            if [ -n "$skip" ]; then
+              printf '%s\tskipped\t0\tneeds%s\n' "$d" "$skip" >> "$TSV"
+              FAILED[$d]=1
+              continue
+            fi
+            t0=$(date +%s)
+            CMAKE_TOOLCHAIN_FILE="$DEPS_TOOLCHAIN" cmake -DREPO="$GITHUB_WORKSPACE" -DDEP="$d" -DOS=linux -DARCH="android-$ABI" \
+              -DROOT="$DEPS_ROOT" -DCACHE="$EXTDEPS_CACHE" -P "$RUNNER_TEMP/one_dep.cmake" > "$LOGS/dep-$d-$ABI.log" 2>&1
+            rc=$?
+            secs=$(( $(date +%s) - t0 ))
+            if [ "$rc" = 0 ]; then
+              printf '%s\tbuilt\t%s\t\n' "$d" "$secs" >> "$TSV"
+            else
+              why=$(grep -m1 -A2 -E 'CMake Error|error:|FAILED:|fatal error|Error:|Could NOT find' "$LOGS/dep-$d-$ABI.log" | tr '\n' ' ' | tr -s ' ' | cut -c1-170)
+              printf '%s\tFAILED\t%s\t%s\n' "$d" "$secs" "$why" >> "$TSV"
+              FAILED[$d]=1
+              for f in CMakeError.log CMakeConfigureLog.yaml; do cp "$DEPS_ROOT/$d/work/build/CMakeFiles/$f" "$LOGS/dep-$d-$ABI-$f" 2>/dev/null; done
+            fi
+            echo "$d rc=$rc ${secs}s"
+            rm -rf "$DEPS_ROOT/$d/work"
+          done
+          [ "${#FAILED[@]}" = 0 ]
 
       # The Qt download is the slow part; both the Android kit and the host kit live under ./qt and are cached per ABI.
       - name: Restore the Qt cache
@@ -265,9 +367,20 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          "$QT_CMAKE" -S . -B "build/probe-$ABI" -G Ninja \
+          # v3: PLATFORM_DETECTED makes Muse skip its own detection (it takes any cross-build for the host OS), OS_IS_ANDROID replaces OS_IS_LIN
+          # so Qt DBus is not requested. LIB_OS=linux with LIB_ARCH=android-<abi> finds no prebuilt archive, so muse_deps builds from source,
+          # and CMAKE_TOOLCHAIN_FILE (environment) lets those builds use the NDK. qt-cmake sets its own toolchain file for Audacity itself.
+          ARCHFLAG=""
+          if [ "$ABI" = arm64-v8a ]; then ARCHFLAG="-DARCH_IS_AARCH64=1"; fi
+          # shellcheck disable=SC2086 # $ARCHFLAG is empty or one flag on purpose
+          CMAKE_TOOLCHAIN_FILE="$DEPS_TOOLCHAIN" "$QT_CMAKE" -S . -B "build/probe-$ABI" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DQT_HOST_PATH="$QT_HOST" \
+            -DPLATFORM_DETECTED=1 \
+            -DOS_IS_ANDROID=1 \
+            $ARCHFLAG \
+            -DLIB_OS=linux \
+            -DLIB_ARCH="android-$ABI" \
             -DANDROID_SDK_ROOT="$ANDROID_HOME" \
             -DANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
             -DMUSE_COMPILE_USE_UNITY=OFF \
@@ -312,10 +425,30 @@ jobs:
             echo "| Configure Audacity | $(rc_of configure) |"
             echo "| Build Audacity | $(rc_of build) |"
             echo
+            if [ -f "$LOGS/deps-$ABI.tsv" ]; then
+              echo "### Libraries built for Android: $(grep -c -P '\tbuilt\t' "$LOGS/deps-$ABI.tsv") built, $(grep -c -P '\tFAILED\t' "$LOGS/deps-$ABI.tsv") failed, $(grep -c -P '\tskipped\t' "$LOGS/deps-$ABI.tsv") skipped"
+              echo
+              echo "| Library | Result | Seconds | First error or reason |"
+              echo "|---|---|---|---|"
+              while IFS=$'\t' read -r d res secs why; do
+                why=$(printf '%s' "$why" | tr -d '`' | sed 's/|/\\|/g')
+                echo "| $d | $res | $secs | $why |"
+              done < "$LOGS/deps-$ABI.tsv"
+              echo
+              n=0
+              while IFS=$'\t' read -r d res secs why; do
+                [ "$res" = FAILED ] || continue
+                n=$((n+1)); [ "$n" -le 5 ] || break
+                echo "#### $d: first error with context"
+                echo '```'
+                grep -n -m1 -B2 -A12 -E 'CMake Error|error:|FAILED:|fatal error|Could NOT find' "$LOGS/dep-$d-$ABI.log" | cut -c1-200 || true
+                echo '```'
+              done < "$LOGS/deps-$ABI.tsv"
+            fi
             if [ -f "$CLOG" ]; then
               echo "### What configure detected"
               echo '```'
-              grep -n -E "Detected CPU Architecture|Qt version:|Architecture could not be detected|Unsupported platform|Using x86_64 as a fallback" "$CLOG" | head -20 || true
+              grep -n -E "Qt version:|Detected CPU Architecture|Unsupported platform|\\[deps\\]|\\[probe\\]" "$CLOG" | head -20 || true
               echo '```'
               echo "### First CMake error, with context"
               echo '```'
@@ -323,7 +456,7 @@ jobs:
               echo '```'
               echo "### Other errors and warnings (first 25)"
               echo '```'
-              grep -n -E "CMake Warning|CMake Error|Could NOT find|Could not find|FATAL_ERROR" "$CLOG" | head -25 || true
+              grep -n -E "CMake Warning|CMake Error|Could NOT find|Could not find|FATAL_ERROR" "$CLOG" | grep -v -F "(deprecated)" | head -25 || true
               echo '```'
             fi
             if [ -f "$LOGS/build-$ABI.log" ]; then
@@ -340,31 +473,23 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Read from the checkout, not from the build: what the source tree says about platforms, so you can see the blockers even when
-      # configure dies before printing them.
+      # Read from the checkout, not from the build: how much of the source tree leans on desktop-only APIs, so the size of the port is
+      # visible even when configure dies early. Counts are files, per top-level folder.
       - name: Static report (what the source tree says)
         if: always()
         run: |
-          PI="$(find . -name GetPlatformInfo.cmake -not -path './build/*' | head -1)"
+          count() { grep -rIlE --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.c' --include='*.mm' "$1" "${@:2}" 2>/dev/null | wc -l; }
           {
             echo "### Static report"
             echo
-            echo "Platform detection (\`$PI\`):"
-            echo '```'
-            grep -n -E "CMAKE_HOST_SYSTEM_NAME|set\(OS_IS_|ARCH_IS_|Unsupported platform|we only have binaries" "$PI" || true
-            echo '```'
-            echo "Prebuilt dependency archives by OS and CPU (muse_deps/prebuilt.lock):"
-            echo '```'
-            awk '$1 !~ /^#/ && NF>=4 {print $3, $4}' muse_deps/prebuilt.lock | sort | uniq -c
-            echo '```'
-            echo "PortAudio recipe, per-OS arguments:"
-            echo '```'
-            grep -n "BD_OS" muse_deps/recipes/portaudio/spec.cmake || true
-            echo '```'
-            echo "PortMixer backends (thirdparty/portmixer/src):"
-            echo '```'
-            ls thirdparty/portmixer/src
-            echo '```'
+            echo "Files that use desktop-only APIs (Qt DBus, ALSA, X11 or xcb, JACK, QProcess), and files that already have an Android guard:"
+            echo
+            echo "| Folder | DBus | ALSA | X11/xcb | JACK | QProcess | Android guard |"
+            echo "|---|---|---|---|---|---|---|"
+            for d in src au3 muse/framework thirdparty; do
+              echo "| $d | $(count 'QDBus|QtDBus' "$d") | $(count '<alsa/' "$d") | $(count '<X11/|<xcb/' "$d") | $(count '<jack/' "$d") | $(count 'QProcess' "$d") | $(count '__ANDROID__|Q_OS_ANDROID' "$d") |"
+            done
+            echo
             echo "Files in au3 that include wx headers: $(grep -rIl -E '#include [<\"]wx/' au3 2>/dev/null | wc -l)"
           } >> "$GITHUB_STEP_SUMMARY"
 
