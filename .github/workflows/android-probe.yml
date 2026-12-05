@@ -35,6 +35,15 @@
 # Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
 # Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
 #
+# v5 (after run 4: 18 of 20 libraries build on both ABIs; portaudio and wxwidgets fail):
+#  - portaudio: now configures, then fails to link with "unable to find library -lpthread". Android has no libpthread (pthread lives in libc) and the portaudio
+#    CMake file links "pthread" by name. The dependency toolchain file puts an empty libpthread.a on the link path. Checked with lld: the missing library gives the
+#    same error, the empty archive satisfies it.
+#  - wxwidgets: it compiles and then a source file fails, but v4 showed muse_deps' own closing "Command failed" line instead of the compiler error. The
+#    reason now comes from the first compiler or linker error. A failed library is also built again with ninja -k 0 (keep going), so one run lists every
+#    failing file and the distinct errors, not just the first one.
+#  - The summary says how many libraries the Audacity configure reused from this run and how many it rebuilt on its own.
+#
 # v4 (after run 3: 15 of 20 libraries built on both ABIs; vorbis, flac, portaudio and wxwidgets failed, libsndfile skipped):
 #  - vorbis and flac: the NDK toolchain sets every find mode to ONLY, so find_library never looks in the other libraries' install folders
 #    (pkg-config still reported ogg 1.3.5, which is why the error says "found version" and still fails). The dependency toolchain file now adds
@@ -160,7 +169,18 @@ jobs:
           endforeach()
           # The portaudio recipe turns JACK on for LIB_OS=linux. There is no JACK on Android.
           set(PA_USE_JACK OFF CACHE BOOL "no JACK on Android" FORCE)
+          # Empty libpthread.a for libraries that link "pthread" by name (portaudio does).
+          if(DEFINED ENV{ANDROID_PROBE_STUBS})
+            foreach(_t SHARED MODULE EXE)
+              string(APPEND CMAKE_${_t}_LINKER_FLAGS_INIT " -L$ENV{ANDROID_PROBE_STUBS}")
+            endforeach()
+          endif()
           EOF
+          # Android has no libpthread (it is part of libc). An empty archive satisfies -lpthread.
+          STUBS="$RUNNER_TEMP/android-stubs"
+          mkdir -p "$STUBS"
+          printf '!<arch>\n' > "$STUBS/libpthread.a"
+          echo "ANDROID_PROBE_STUBS=$STUBS" >> "$GITHUB_ENV"
           echo "DEPS_TOOLCHAIN=$T" >> "$GITHUB_ENV"
           cat "$T"
 
@@ -204,6 +224,16 @@ jobs:
                     DEPENDS_PREFIXES "${_prefixes}" STATIC "${DEP_STATIC}")
           message(STATUS "[probe] ${DEP}: built")
           EOF
+          # Line number of the most telling error in a log: a compiler or linker error first, then a CMake error that is not muse_deps' own
+          # closing "Command failed", then a ninja FAILED line, then a missing package.
+          first_error_line() {
+            local f="$1" n
+            n=$(grep -n -E 'fatal error:|[ :]error:|undefined reference|undefined symbol' "$f" | head -1 | cut -d: -f1)
+            [ -z "$n" ] && n=$(grep -n 'CMake Error' "$f" | grep -v 'build_dependency.cmake' | head -1 | cut -d: -f1)
+            [ -z "$n" ] && n=$(grep -n 'FAILED:' "$f" | head -1 | cut -d: -f1)
+            [ -z "$n" ] && n=$(grep -n 'Could NOT find' "$f" | head -1 | cut -d: -f1)
+            echo "$n"
+          }
           declare -A NEEDS=( [libpng]="zlib" [vorbis]="ogg" [flac]="ogg" [opusfile]="ogg opus" [libsndfile]="ogg vorbis flac opus" [libid3tag]="zlib" )
           ORDER="${DEPS_ORDER:-zlib expat ogg opus libpng vorbis flac opusfile libsndfile libid3tag lame mpg123 wavpack twolame sqlite soxr soundtouch sbsms portaudio wxwidgets}"
           TSV="$LOGS/deps-$ABI.tsv"
@@ -225,14 +255,15 @@ jobs:
             if [ "$rc" = 0 ]; then
               printf '%s\tbuilt\t%s\t\n' "$d" "$secs" >> "$TSV"
             else
-              why=""
-              for p in 'CMake Error' 'fatal error|error:' 'FAILED:' 'Could NOT find'; do
-                why=$(grep -m1 -A2 -E "$p" "$LOGS/dep-$d-$ABI.log" | tr '\n' ' ' | tr -s ' ' | cut -c1-170)
-                [ -n "$why" ] && break
-              done
+              n=$(first_error_line "$LOGS/dep-$d-$ABI.log")
+              why=$(sed -n "${n:-1},$((${n:-1}+2))p" "$LOGS/dep-$d-$ABI.log" | tr '\n' ' ' | tr -s ' ' | cut -c1-170)
               printf '%s\tFAILED\t%s\t%s\n' "$d" "$secs" "$why" >> "$TSV"
               FAILED[$d]=1
               for f in CMakeError.log CMakeConfigureLog.yaml; do cp "$DEPS_ROOT/$d/work/build/CMakeFiles/$f" "$LOGS/dep-$d-$ABI-$f" 2>/dev/null; done
+              # Keep going past the first failing file so one run shows every failure (compile and link errors only; a configure failure has no build.ninja).
+              if [ -f "$DEPS_ROOT/$d/work/build/build.ninja" ]; then
+                timeout 900 ninja -C "$DEPS_ROOT/$d/work/build" -k 0 > "$LOGS/dep-$d-$ABI-keepgoing.log" 2>&1
+              fi
             fi
             echo "$d rc=$rc ${secs}s"
             rm -rf "$DEPS_ROOT/$d/work"
@@ -437,6 +468,14 @@ jobs:
       - name: Summary
         if: always()
         run: |
+          first_error_line() {
+            local f="$1" n
+            n=$(grep -n -E 'fatal error:|[ :]error:|undefined reference|undefined symbol' "$f" | head -1 | cut -d: -f1)
+            [ -z "$n" ] && n=$(grep -n 'CMake Error' "$f" | grep -v 'build_dependency.cmake' | head -1 | cut -d: -f1)
+            [ -z "$n" ] && n=$(grep -n 'FAILED:' "$f" | head -1 | cut -d: -f1)
+            [ -z "$n" ] && n=$(grep -n 'Could NOT find' "$f" | head -1 | cut -d: -f1)
+            echo "$n"
+          }
           rc_of() { if [ -f "$LOGS/$1-$ABI.rc" ]; then if [ "$(cat "$LOGS/$1-$ABI.rc")" = "0" ]; then echo "passed"; else echo "FAILED (exit $(cat "$LOGS/$1-$ABI.rc"))"; fi; else echo "not run"; fi; }
           CLOG="$LOGS/configure-$ABI.log"
           {
@@ -466,12 +505,23 @@ jobs:
                 n=$((n+1)); [ "$n" -le 4 ] || break
                 echo "#### $d: first error with context"
                 echo '```'
-                for p in 'CMake Error' 'fatal error|error:' 'FAILED:' 'Could NOT find'; do
-                  grep -qE "$p" "$LOGS/dep-$d-$ABI.log" || continue
-                  grep -n -m1 -B3 -A14 -E "$p" "$LOGS/dep-$d-$ABI.log" | cut -c1-200
-                  break
-                done
+                ln=$(first_error_line "$LOGS/dep-$d-$ABI.log")
+                if [ -n "$ln" ]; then
+                  sed -n "$(( ln > 3 ? ln - 3 : 1 )),$(( ln + 14 ))p" "$LOGS/dep-$d-$ABI.log" | cut -c1-200
+                fi
                 echo '```'
+                if [ -s "$LOGS/dep-$d-$ABI-keepgoing.log" ]; then
+                  K="$LOGS/dep-$d-$ABI-keepgoing.log"
+                  echo "#### $d: keep-going build, $(grep -c '^FAILED:' "$K") failed steps"
+                  echo "Distinct errors (count, message):"
+                  echo '```'
+                  grep -E '[ :]error:|undefined reference|undefined symbol' "$K" | sed -E 's/^[^ ]*: (fatal )?error: //' | cut -c1-150 | sort | uniq -c | sort -rn | head -15
+                  echo '```'
+                  echo "Failing files:"
+                  echo '```'
+                  grep '^FAILED:' "$K" | awk '{print $NF}' | sed -E 's#^.*/(src|3rdparty)/#\1/#' | head -30
+                  echo '```'
+                fi
                 echo "#### $d: last lines of the log"
                 echo '```'
                 tail -n 12 "$LOGS/dep-$d-$ABI.log" | cut -c1-200
@@ -481,6 +531,7 @@ jobs:
             if [ -f "$CLOG" ]; then
               echo "### What configure detected"
               echo '```'
+              echo "libraries reused from the dependency step: $(grep -c 'up-to-date (recipe unchanged)' "$CLOG"), built by configure itself: $(grep -c -E '\] (fetch|cached) ' "$CLOG")"
               grep -n -E "Qt version:|Detected CPU Architecture|Unsupported platform|\\[deps\\]|\\[probe\\]" "$CLOG" | head -20 || true
               echo '```'
               echo "### First CMake error, with context"
