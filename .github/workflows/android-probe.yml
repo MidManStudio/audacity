@@ -35,6 +35,13 @@
 # Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
 # Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
 #
+# v7 (after run 6: all 20 libraries build on both ABIs, wx and portaudio included; configure then asks for more):
+#  - Muse's own manifest (muse/buildscripts/cmake/ExtDepsManifest.cmake) also needs freetype, harfbuzz and msdfgen for its draw module. Configure
+#    built freetype itself and failed on harfbuzz ("Could NOT find Freetype"): inside configure the nested builds get Qt's toolchain file, not the
+#    dependency toolchain file, so the find roots are missing there. The dependency step now builds those three too, in the same way as the other 20,
+#    so configure only reuses them. The summary lists any library configure still had to build by itself; if that list is not empty, it is the next
+#    library to add to the dependency step.
+#
 # v6 (after run 5: portaudio still fails to link, and the wx errors are now understood):
 #  - portaudio: the -L flag in the toolchain file did not reach the link line, so the empty libpthread.a now goes into the NDK sysroot itself
 #    (next to libc.a for every ABI, and in the API 28 folder), which clang searches. Android has no libpthread; pthread lives in libc.
@@ -251,7 +258,7 @@ jobs:
           tail -n 8 "$R/spec.cmake"
           ls -la "$R/patch"
 
-      # The 20 libraries the manifest asks for (openssl and libcurl only with AU_USE_LIBCURL, which is off). Each one runs through muse_deps' own
+      # The 20 libraries the Audacity manifest asks for (openssl and libcurl only with AU_USE_LIBCURL, which is off), plus freetype, harfbuzz and msdfgen from Muse's manifest. Each one runs through muse_deps' own
       # build_dep in its own cmake process, so one failure does not stop the next, and a library whose own dependency failed is skipped
       # and named. The install folders match what the Audacity configure expects, so it reuses whatever built.
       - name: Build the dependencies for Android (one by one)
@@ -291,8 +298,8 @@ jobs:
             [ -z "$n" ] && n=$(grep -n 'Could NOT find' "$f" | head -1 | cut -d: -f1)
             echo "$n"
           }
-          declare -A NEEDS=( [libpng]="zlib" [vorbis]="ogg" [flac]="ogg" [opusfile]="ogg opus" [libsndfile]="ogg vorbis flac opus" [libid3tag]="zlib" )
-          ORDER="${DEPS_ORDER:-zlib expat ogg opus libpng vorbis flac opusfile libsndfile libid3tag lame mpg123 wavpack twolame sqlite soxr soundtouch sbsms portaudio wxwidgets}"
+          declare -A NEEDS=( [freetype]="zlib libpng" [harfbuzz]="freetype" [msdfgen]="freetype" [libpng]="zlib" [vorbis]="ogg" [flac]="ogg" [opusfile]="ogg opus" [libsndfile]="ogg vorbis flac opus" [libid3tag]="zlib" )
+          ORDER="${DEPS_ORDER:-zlib expat ogg opus libpng vorbis flac opusfile libsndfile libid3tag lame mpg123 wavpack twolame sqlite soxr soundtouch sbsms portaudio wxwidgets freetype harfbuzz msdfgen}"
           TSV="$LOGS/deps-$ABI.tsv"
           : > "$TSV"
           declare -A FAILED=()
@@ -588,7 +595,7 @@ jobs:
             if [ -f "$CLOG" ]; then
               echo "### What configure detected"
               echo '```'
-              echo "libraries reused from the dependency step: $(grep -c 'up-to-date (recipe unchanged)' "$CLOG"), built by configure itself: $(grep -c -E '\] (fetch|cached) ' "$CLOG")"
+              echo "libraries reused from the dependency step: $(grep -c 'up-to-date (recipe unchanged)' "$CLOG"), built by configure itself: $(grep -c -E '\] (fetch|cached) ' "$CLOG") ($(grep -E '\] (fetch|cached) ' "$CLOG" | sed -E 's/^-- \[([^]]+)\].*/\1/' | sort -u | tr '\n' ' '))"
               grep -n -E "Qt version:|Detected CPU Architecture|Unsupported platform|\\[deps\\]|\\[probe\\]" "$CLOG" | head -20 || true
               echo '```'
               echo "### First CMake error, with context"
