@@ -1,1 +1,23 @@
 
+// Brought to u by MidManStudio
+// FILE: .mdix/replacements/replacements.mdix
+//
+// Android port of the Audacity fork. Every file inside replacements.tar.gz sits
+// under its real repo path, so each one is resolved directly, nothing is searched.
+
+@CONFIG(
+  version    -> "1.0.0"
+  features   -> "data"
+  debug_mode -> "off"
+)
+
+@QUICKFUNCS(
+  ~target<object>(name, path) { return { name = name, path = path } }
+)
+
+@DATA(
+  target_root = "."
+
+  ignore::
+    "README.md"
+)
