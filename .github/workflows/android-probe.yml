@@ -35,6 +35,19 @@
 # Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
 # Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
 #
+# v6 (after run 5: portaudio still fails to link, and the wx errors are now understood):
+#  - portaudio: the -L flag in the toolchain file did not reach the link line, so the empty libpthread.a now goes into the NDK sysroot itself
+#    (next to libc.a for every ABI, and in the API 28 folder), which clang searches. Android has no libpthread; pthread lives in libc.
+#  - wxwidgets: wx 3.2.6 has an old Android port that switches on whenever __ANDROID__ is defined (include/wx/platform.h). It pulls in a hard-coded
+#    32-bit config (size_t is "unsigned int", which is wrong on arm64 and gave the 38 wxString operator[] ambiguity errors) and turns wxUSE_INTL off
+#    (wxDateTime then fails on the undeclared wxUILocale). That port is for old NDKs and not for a base-only build, so a patch makes wx see a plain
+#    Linux/Unix target and take its configuration from the CMake checks. A second patch adds the missing <unistd.h> to the bundled zlib (clang 16+ made
+#    the implicit lseek/read/write/close declarations errors). Both patches are written into the muse_deps checkout on the runner and listed in the
+#    wxwidgets recipe as DEP_PATCHES_LINUX, so the probe and the Audacity configure see the same recipe. The submodule itself is not changed.
+#    Both failures were reproduced on Linux with clang 18 (same error counts as run 5) and the patches cure them there.
+#  - The dependency cache now saves a new entry every run (key ends in the run id, restore-keys picks the latest). The old fixed key was only ever saved once,
+#    which is why vorbis, flac and libsndfile were rebuilt on every run.
+#
 # v5 (after run 4: 18 of 20 libraries build on both ABIs; portaudio and wxwidgets fail):
 #  - portaudio: now configures, then fails to link with "unable to find library -lpthread". Android has no libpthread (pthread lives in libc) and the portaudio
 #    CMake file links "pthread" by name. The dependency toolchain file puts an empty libpthread.a on the link path. Checked with lld: the missing library gives the
@@ -169,18 +182,15 @@ jobs:
           endforeach()
           # The portaudio recipe turns JACK on for LIB_OS=linux. There is no JACK on Android.
           set(PA_USE_JACK OFF CACHE BOOL "no JACK on Android" FORCE)
-          # Empty libpthread.a for libraries that link "pthread" by name (portaudio does).
-          if(DEFINED ENV{ANDROID_PROBE_STUBS})
-            foreach(_t SHARED MODULE EXE)
-              string(APPEND CMAKE_${_t}_LINKER_FLAGS_INIT " -L$ENV{ANDROID_PROBE_STUBS}")
-            endforeach()
-          endif()
           EOF
-          # Android has no libpthread (it is part of libc). An empty archive satisfies -lpthread.
-          STUBS="$RUNNER_TEMP/android-stubs"
-          mkdir -p "$STUBS"
-          printf '!<arch>\n' > "$STUBS/libpthread.a"
-          echo "ANDROID_PROBE_STUBS=$STUBS" >> "$GITHUB_ENV"
+          # Android has no libpthread (pthread is part of libc), but libraries such as portaudio link "pthread" by name. An empty archive in the
+          # sysroot, next to libc.a for each ABI, satisfies -lpthread. clang always searches there, so no linker flag has to reach the link line.
+          SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          for d in "$SYSROOT"/usr/lib/*-linux-android* "$SYSROOT"/usr/lib/*-linux-android*/28; do
+            [ -d "$d" ] || continue
+            printf '!<arch>\n' > "$d/libpthread.a" 2>/dev/null || printf '!<arch>\n' | sudo tee "$d/libpthread.a" > /dev/null
+          done
+          ls -la "$SYSROOT"/usr/lib/*-linux-android*/libpthread.a "$SYSROOT"/usr/lib/*-linux-android*/28/libpthread.a
           echo "DEPS_TOOLCHAIN=$T" >> "$GITHUB_ENV"
           cat "$T"
 
@@ -192,7 +202,54 @@ jobs:
           path: |
             deps-cache
             build/probe-${{ matrix.abi }}/_deps
-          key: deps-${{ matrix.abi }}-${{ hashFiles('muse_deps/recipes/**') }}-v1
+          key: deps-${{ matrix.abi }}-${{ github.run_id }}
+          restore-keys: |
+            deps-${{ matrix.abi }}-
+
+      # wx 3.2.6 checks __ANDROID__ in include/wx/platform.h and switches to a hard-coded 32-bit Android config with wxUSE_INTL off. The first patch turns that
+      # off, so a base-only build on Android takes its configuration from the CMake checks, like Linux. The second adds <unistd.h> to the bundled zlib.
+      # muse_deps applies DEP_PATCHES_LINUX with git apply, the way it applies DEP_PATCHES_MACOS for macOS. This edits the checkout on the runner only.
+      - name: Patch the wxwidgets recipe for Android
+        run: |
+          R=muse_deps/recipes/wxwidgets
+          mkdir -p "$R/patch"
+          cat > "$R/patch/android-0001-no-legacy-android-port.patch" <<'EOF'
+          --- a/include/wx/platform.h
+          +++ b/include/wx/platform.h
+          @@ -141,7 +141,7 @@
+ 
+           #endif /* (__WXGTK__ || __WXQT__) && __WINDOWS__ */
+ 
+          -#ifdef __ANDROID__
+          +#if defined(__ANDROID__) && defined(WX_USE_LEGACY_ANDROID_PORT)
+           #   define __WXANDROID__
+           #   include "wx/android/config_android.h"
+           #endif
+          EOF
+          cat > "$R/patch/android-0002-zlib-include-unistd.patch" <<'EOF'
+          --- a/src/zlib/gzguts.h
+          +++ b/src/zlib/gzguts.h
+          @@ -30,6 +30,9 @@
+           #  define _POSIX_SOURCE
+           #endif
+           #include <fcntl.h>
+          +#ifndef _WIN32
+          +#  include <unistd.h>
+          +#endif
+ 
+           #ifdef _WIN32
+           #  include <stddef.h>
+          EOF
+          cat >> "$R/spec.cmake" <<'EOF'
+
+          # Android build probe: see .github/workflows/android-probe.yml
+          set(DEP_PATCHES_LINUX
+              patch/android-0001-no-legacy-android-port.patch
+              patch/android-0002-zlib-include-unistd.patch
+          )
+          EOF
+          tail -n 8 "$R/spec.cmake"
+          ls -la "$R/patch"
 
       # The 20 libraries the manifest asks for (openssl and libcurl only with AU_USE_LIBCURL, which is off). Each one runs through muse_deps' own
       # build_dep in its own cmake process, so one failure does not stop the next, and a library whose own dependency failed is skipped
