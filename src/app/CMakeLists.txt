@@ -439,6 +439,12 @@ elseif(OS_IS_MAC)
 ###########################################
 elseif(OS_IS_WASM)
 
+###########################################
+# Android
+###########################################
+elseif(OS_IS_ANDROID)
+    # Qt builds the app library and the APK, nothing to install here
+
 else()
     message(FATAL_ERROR "Unsupported Platform: ${CMAKE_HOST_SYSTEM_NAME}")
 endif()

@@ -163,3 +163,10 @@ if (OS_IS_MAC)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0)
 endif(OS_IS_MAC)
 
+###########################################
+# Android
+###########################################
+if (OS_IS_ANDROID)
+    # wx is built with 64-bit file offsets, 32-bit ABIs need the same in our own sources
+    add_compile_definitions(_FILE_OFFSET_BITS=64)
+endif()

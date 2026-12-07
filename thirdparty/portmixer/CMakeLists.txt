@@ -4,7 +4,7 @@ add_library( ${TARGET} STATIC )
 
 set(TARGET_ROOT ${CMAKE_CURRENT_LIST_DIR})
 
-if (UNIX AND NOT APPLE)
+if (UNIX AND NOT APPLE AND NOT ANDROID)
    include(CheckIncludeFile)
    set(CMAKE_REQUIRED_LIBRARIES portaudio::portaudio)
 

@@ -75,7 +75,8 @@ set( AUDACITY_VERSION_DEFS
 
 # Platform-specific wxWidgets definitions
 # Shared by all AU3 libraries and au3wrap module to avoid duplication
-if(OS_IS_LIN)
+if(OS_IS_LIN OR OS_IS_ANDROID)
+    # Android uses wxBase like Linux
     set(WXPLATFORM_DEFS -D__WXGTK__)
 elseif(OS_IS_MAC)
     set(WXPLATFORM_DEFS -D__WXMAC__ -D__WXOSX__ -D__WXOSX_COCOA__)
