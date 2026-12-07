@@ -35,6 +35,11 @@
 # Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
 # Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
 #
+# v8 (after run 8): run 8 failed exactly like run 7 because the replacements archive had been committed but "Apply replacements" had not been run, so the
+#  fork's CMake files were still unpatched. The probe now unpacks .mdix/replacements/*.tar.gz over the checkout on the runner before anything else
+#  (input use_replacements, default on). Nothing is committed by this; "Apply replacements" is still what puts the files into the repo. When the repo
+#  already holds the same files the overlay changes nothing, and the summary says how many files it overlaid.
+#
 # v7 (after run 6: all 20 libraries build on both ABIs, wx and portaudio included; configure then asks for more):
 #  - Muse's own manifest (muse/buildscripts/cmake/ExtDepsManifest.cmake) also needs freetype, harfbuzz and msdfgen for its draw module. Configure
 #    built freetype itself and failed on harfbuzz ("Could NOT find Freetype"): inside configure the nested builds get Qt's toolchain file, not the
@@ -88,6 +93,11 @@ on:
         description: "Qt version to install (Audacity wants 6.10 or newer; its BUILDING.md names 6.11)"
         type: string
         default: "6.11.0"
+      use_replacements:
+        description: "Unpack .mdix/replacements/*.tar.gz over the checkout on the runner first (nothing is committed), so a run does not depend on Apply replacements having run"
+        type: choice
+        default: "on"
+        options: ["on", "off"]
       sanity:
         description: "First build a tiny Qt Quick app for the same ABI, to prove Qt, NDK and SDK work without Audacity"
         type: choice
@@ -129,6 +139,36 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Overlay the replacements archive (runner only)
+        if: inputs.use_replacements == 'on'
+        run: |
+          shopt -s nullglob
+          found=0
+          for a in .mdix/replacements/*.tar.gz .mdix/replacements/*.tgz; do
+            found=1
+            if tar tzf "$a" | grep -q -E '(^/|(^|/)\.\.(/|$))'; then
+              echo "unsafe path in $a, skipped"
+              continue
+            fi
+            T="$(mktemp -d)"
+            tar xzf "$a" -C "$T"
+            changed=0
+            while IFS= read -r f; do
+              f="${f#./}"
+              if ! cmp -s "$T/$f" "$f"; then
+                changed=$((changed + 1))
+                echo "overlay: $f"
+              fi
+            done < <(cd "$T" && find . -type f | sort)
+            cp -a "$T"/. .
+            {
+              echo "### Replacements overlay"
+              echo "$a: $changed file(s) differed from the checkout and were overlaid on the runner (not committed)."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          [ "$found" = 1 ] || echo "no replacements archive found, nothing overlaid"
 
       - name: Free disk space
         run: |
