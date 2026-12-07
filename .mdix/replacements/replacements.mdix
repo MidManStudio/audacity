@@ -7,7 +7,7 @@
 
 @CONFIG(
   version    -> "1.0.0"
-  features   -> "data"
+  
   debug_mode -> "off"
 )
 
