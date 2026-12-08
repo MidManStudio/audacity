@@ -35,6 +35,15 @@
 # Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
 # Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
 #
+# v10 (after run 11: the build reached 3813 of 3817 steps on both ABIs, the only failure is one upstream bug):
+#  - appfactory.cpp adds NyquistEffectsModule unconditionally, but the header is only included when AU_MODULE_EFFECTS_NYQUIST is on, and this probe turns
+#    it off (lv2 and vst have stub modules, nyquist does not). The replacements archive now guards both uses with #if AU_MODULE_EFFECTS_NYQUIST.
+#  - 32-bit fix in Muse's ring queue (nextPowerOfTwo shifted a 32-bit size_t by 32, undefined behaviour, 748 warnings on armv7).
+#  - New input apk (default on): when the build succeeds, build the APK too (cmake --build ... --target apk) and attach it as an artifact.
+#  - ccache: compiles are cached between runs (cache key ends in the run id), so a rerun after a small fix takes minutes and not half an hour.
+#  - The summary lists every shared library the dependency step produced with its SONAME. An APK only carries files named lib*.so, so a versioned
+#    SONAME (libfoo.so.0) will have to be dealt with before the app can start on a phone.
+#
 # v9 (after run 10: configure passes on both ABIs, the build starts and reaches 1866 of 3817 steps before failures block the rest):
 #  - muse_ui and muse_accessibility: Qt defines Q_OS_LINUX on Android as well (Q_OS_ANDROID implies it), so Muse picked its desktop Linux code, which needs
 #    Qt DBus and Qt private headers that the Android kit does not have. A step edits the three Muse files involved so that Android takes the stub
@@ -122,6 +131,11 @@ on:
         type: choice
         default: "off"
         options: ["off", "on"]
+      apk:
+        description: "If the build succeeds, also build the APK and attach it"
+        type: choice
+        default: "on"
+        options: ["on", "off"]
 
 env:
   # Qt 6.11 is built against NDK 27.2.12479018, which nttld/setup-ndk calls r27c.
@@ -142,6 +156,11 @@ jobs:
       LOGS: ${{ github.workspace }}/logs
       EXTDEPS_CACHE: ${{ github.workspace }}/deps-cache
       DEPS_ROOT: ${{ github.workspace }}/build/probe-${{ matrix.abi }}/_deps
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 2G
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     steps:
       # The muse and muse_deps submodules hold the platform detection and the dependency recipes; without them nothing configures.
       - uses: actions/checkout@v4
@@ -182,7 +201,7 @@ jobs:
       # Qt defines Q_OS_LINUX on Android too, so Muse's desktop Linux code gets compiled there: the Linux platform theme (needs Qt DBus) and the accessibility
       # hack (needs Qt private headers). These guards say "desktop Linux, not Android" in the files that failed to compile in run 10; every other
       # Q_OS_LINUX site is left alone until it fails. This edits the Muse checkout on the runner only.
-      - name: Android guards for the Muse framework
+      - name: Android fixes for the Muse framework
         run: |
           F="muse/framework/ui/uimodule.h muse/framework/ui/uimodule.cpp muse/framework/accessibility/internal/accessibilitycontroller.cpp"
           # shellcheck disable=SC2086 # the list is split on purpose
@@ -194,6 +213,15 @@ jobs:
           grep -n 'Q_OS_LINUX' $F
           # shellcheck disable=SC2086
           [ "$(grep -c '!defined(Q_OS_ANDROID)' $F | awk -F: '{s+=$NF} END {print s}')" -ge 5 ]
+          # Muse's lock-free queue rounds a capacity up to a power of two with "n |= n >> 32", which is undefined for a 32-bit size_t (748 warnings on armv7
+          # in run 11). Shifting by half the width is the same step on 64-bit and a harmless repeat of the previous step on 32-bit.
+          Q="muse/framework/global/thirdparty/kors_async/async/internal/ringqueue.h muse/framework/global/thirdparty/kors_rpcqueue/rpcqueue/ringqueue.h"
+          # shellcheck disable=SC2086
+          sed -i 's/n |= n >> 32;/n |= n >> (sizeof(n) * 4);/' $Q
+          # shellcheck disable=SC2086
+          grep -n 'sizeof(n) \* 4' $Q
+          # shellcheck disable=SC2086
+          [ "$(grep -c 'sizeof(n) \* 4' $Q | awk -F: '{s+=$NF} END {print s}')" -eq 2 ]
 
       - name: Free disk space
         run: |
@@ -204,7 +232,7 @@ jobs:
       - name: Install host packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build cmake p7zip-full python3-pip patchelf \
+          sudo apt-get install -y --no-install-recommends ninja-build cmake p7zip-full python3-pip patchelf ccache \
             libgl1-mesa-dev libegl1 libxkbcommon-x11-0 libxcb-cursor0 libfontconfig1 libdbus-1-3 libglib2.0-0
 
       # Qt 6.11 documents JDK 21.
@@ -546,6 +574,15 @@ jobs:
           find build -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/sanity-apk/qt-sanity-$ABI.apk" \; 2>/dev/null
           exit "$rc"
 
+      - name: Restore the ccache
+        if: inputs.build == 'on'
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.abi }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.abi }}-
+
       # The probe. Configure may fail, and the summary below says where. The module switches are the scope cut named in the header.
       - name: Configure Audacity for Android
         id: configure
@@ -568,6 +605,8 @@ jobs:
             -DLIB_ARCH="android-$ABI" \
             -DANDROID_SDK_ROOT="$ANDROID_HOME" \
             -DANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DMUSE_COMPILE_USE_UNITY=OFF \
             -DMUSE_COMPILE_USE_CCACHE=OFF \
             -DMUSE_ENABLE_UNIT_TESTS=OFF \
@@ -585,6 +624,7 @@ jobs:
 
       # Only when asked, and only when configure got through. "-k 0" keeps ninja going so one run lists many errors.
       - name: Build Audacity (keep going)
+        id: build
         if: inputs.build == 'on' && steps.configure.outcome == 'success'
         continue-on-error: true
         run: |
@@ -592,6 +632,19 @@ jobs:
           cmake --build "build/probe-$ABI" -- -k 0 2>&1 | tee "$LOGS/build-$ABI.log"
           rc="${PIPESTATUS[0]}"
           echo "$rc" > "$LOGS/build-$ABI.rc"
+          exit "$rc"
+
+      # Qt's apk target runs androiddeployqt (Gradle), the same way the sanity app was packaged. Only after a clean build.
+      - name: Build the APK
+        if: inputs.build == 'on' && inputs.apk == 'on' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set +e
+          cmake --build "build/probe-$ABI" --target apk 2>&1 | tee "$LOGS/apk-$ABI.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$LOGS/apk-$ABI.rc"
+          mkdir -p "$GITHUB_WORKSPACE/audacity-apk"
+          find "build/probe-$ABI" -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/audacity-apk/audacity-$ABI.apk" \; 2>/dev/null
           exit "$rc"
 
       - name: Summary
@@ -617,6 +670,7 @@ jobs:
             echo "| Sanity Qt Quick app | $(rc_of sanity) |"
             echo "| Configure Audacity | $(rc_of configure) |"
             echo "| Build Audacity | $(rc_of build) |"
+            echo "| Build APK | $(rc_of apk) |"
             echo
             if [ -f "$LOGS/deps-$ABI.tsv" ]; then
               echo "### Libraries built for Android: $(grep -c -P '\tbuilt\t' "$LOGS/deps-$ABI.tsv") built, $(grep -c -P '\tFAILED\t' "$LOGS/deps-$ABI.tsv") failed, $(grep -c -P '\tskipped\t' "$LOGS/deps-$ABI.tsv") skipped"
@@ -695,6 +749,24 @@ jobs:
               grep -o "fatal error: '[^']*' file not found" "$B" | sort | uniq -c | sort -rn | head -20
               echo '```'
             fi
+            if [ -f "$LOGS/apk-$ABI.log" ]; then
+              echo "### APK build: last 30 lines"
+              echo '```'
+              tail -30 "$LOGS/apk-$ABI.log" | cut -c1-200
+              echo '```'
+              find "$GITHUB_WORKSPACE/audacity-apk" -name '*.apk' -printf '%s bytes  %p\n' 2>/dev/null
+            fi
+            if [ -f "$LOGS/build-$ABI.log" ]; then
+              echo "ccache: $(ccache -s 2>/dev/null | grep -i -E 'hits|hit rate|cache size' | tr -s ' ' | tr '\n' ';' | cut -c1-200)"
+            fi
+            if [ -d "$DEPS_ROOT" ]; then
+              echo "### Shared libraries from the dependency step (an APK only carries lib*.so)"
+              echo '```'
+              find "$DEPS_ROOT" -path '*/work' -prune -o \( -name '*.so' -o -name '*.so.*' \) -type f -print 2>/dev/null | sort | while read -r f; do
+                echo "$(basename "$f")  soname=$(readelf -d "$f" 2>/dev/null | sed -n 's/.*SONAME.*\[\(.*\)\]/\1/p')"
+              done | head -60
+              echo '```'
+            fi
             if [ -f "$LOGS/sanity-$ABI.log" ] && [ "$(cat "$LOGS/sanity-$ABI.rc" 2>/dev/null)" != "0" ]; then
               echo "### Sanity build: last 25 lines"
               echo '```'
@@ -733,6 +805,14 @@ jobs:
             build/probe-*/CMakeFiles/CMakeConfigureLog.yaml
             build/probe-*/CMakeFiles/CMakeError.log
             build/probe-*/CMakeFiles/CMakeOutput.log
+          if-no-files-found: ignore
+
+      - name: Upload the Audacity APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audacity-apk-${{ matrix.abi }}
+          path: audacity-apk/*.apk
           if-no-files-found: ignore
 
       - name: Upload sanity APK
