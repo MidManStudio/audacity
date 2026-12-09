@@ -35,6 +35,14 @@
 # Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
 # Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
 #
+# v12 (after run 13: the signed APK installs on the A13 but crashes on opening):
+#  - Cause, read straight from the APK: libaudacity needs 21 library files (ogg, vorbis, flac, opus, portaudio, sndfile, wx base, expat, freetype, harfbuzz,
+#    sqlite, soxr, ...) and the APK carried none of them. androiddeployqt packs Qt libraries only, so the first System.loadLibrary failed at once.
+#  - Fix (src/app/CMakeLists.txt, in the replacements archive): the Android branch hands every lib*.so of the dependency step to QT_ANDROID_EXTRA_LIBS.
+#    The configure log lists each one ("Android extra lib: ...").
+#  - The APK check now reads the NEEDED entries of every library inside the APK and lists any that is neither in the APK nor part of Android. The step
+#    fails when something is missing, so a phone with no logcat still gets the answer on the summary page. The library list is no longer cut at 80 lines.
+#
 # v11 (after run 12: configure, build and APK all pass on both ABIs, but the A13 says "App not installed as package appears to be invalid"):
 #  - Cause: CMAKE_BUILD_TYPE=Release makes Qt's apk target call androiddeployqt with --release, which produces an UNSIGNED release APK (Qt only signs it when
 #    QT_ANDROID_SIGN_APK is set, see Qt6AndroidMacros.cmake). Android refuses to install an unsigned APK, and Samsung's installer words that as "invalid".
@@ -698,9 +706,20 @@ jobs:
             echo "== manifest summary"
             "$BT/aapt2" dump badging "$APK" 2>&1 | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|launchable-activity|application-label:)" | cut -c1-200 | head -10
             echo "== native libraries inside the APK"
-            unzip -l "$APK" | awk '{print $1"  "$4}' | grep -E ' lib/' | head -80
+            unzip -l "$APK" | awk '{print $1"  "$4}' | grep -E ' lib/' | head -300
           } >> "$CHK" 2>&1
-          "$BT/apksigner" verify "$APK" > /dev/null 2>&1
+          # A library file that another library asks for but the APK does not hold makes the app die on start (UnsatisfiedLinkError).
+          XT="$(mktemp -d)"
+          unzip -q -o "$APK" "lib/$ABI/*.so" -d "$XT" > /dev/null 2>&1
+          find "$XT/lib/$ABI" -maxdepth 1 -name '*.so' -printf '%f\n' 2> /dev/null | sort > "$XT/have.txt"
+          for f in "$XT/lib/$ABI"/*.so; do readelf -d "$f" 2> /dev/null | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'; done | sort -u > "$XT/need.txt"
+          comm -23 "$XT/need.txt" "$XT/have.txt" | grep -vxE 'lib(c|m|dl|log|z|EGL|GLESv1_CM|GLESv2|GLESv3|android|OpenSLES|jnigraphics|vulkan|mediandk|aaudio|amidi|nativewindow|camera2ndk)\.so' > "$XT/missing.txt"
+          {
+            echo "== libraries the APK needs but does not carry"
+            if [ -s "$XT/missing.txt" ]; then cat "$XT/missing.txt"; else echo "none, every NEEDED entry is in the APK or part of Android"; fi
+          } >> "$CHK" 2>&1
+          if [ -s "$XT/missing.txt" ]; then echo "::error::The APK lacks $(wc -l < "$XT/missing.txt") libraries it needs: $(tr '\n' ' ' < "$XT/missing.txt")"; fi
+          "$BT/apksigner" verify "$APK" > /dev/null 2>&1 && [ ! -s "$XT/missing.txt" ]
 
       - name: Summary
         if: always()
