@@ -35,6 +35,15 @@
 # Audacity needs one by one with the NDK, keep going past failures, and list every failing library in the summary, not just the first.
 # Libraries that built are reused by the Audacity configure that follows (same folder, same signature) and are cached for the next run.
 #
+# v11 (after run 12: configure, build and APK all pass on both ABIs, but the A13 says "App not installed as package appears to be invalid"):
+#  - Cause: CMAKE_BUILD_TYPE=Release makes Qt's apk target call androiddeployqt with --release, which produces an UNSIGNED release APK (Qt only signs it when
+#    QT_ANDROID_SIGN_APK is set, see Qt6AndroidMacros.cmake). Android refuses to install an unsigned APK, and Samsung's installer words that as "invalid".
+#    The C++ stays Release; QT_ANDROID_DEPLOYMENT_TYPE=Debug makes the packaging step the debug one, which Gradle signs with the debug key. Set for the
+#    sanity app and for Audacity.
+#  - A new step checks the finished APK (apksigner verify, manifest summary, native libraries inside) and, if the signature is missing, zipaligns and signs
+#    it with the debug key (kept in the cache so later APKs install over earlier ones). The summary shows what it found.
+#  - The step that picks the APK now lists every .apk the build left and prefers the debug one, instead of copying all of them over each other.
+#
 # v10 (after run 11: the build reached 3813 of 3817 steps on both ABIs, the only failure is one upstream bug):
 #  - appfactory.cpp adds NyquistEffectsModule unconditionally, but the header is only included when AU_MODULE_EFFECTS_NYQUIST is on, and this probe turns
 #    it off (lv2 and vst have stub modules, nyquist does not). The replacements archive now guards both uses with #if AU_MODULE_EFFECTS_NYQUIST.
@@ -566,6 +575,7 @@ jobs:
           {
             "$QT_CMAKE" -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DQT_HOST_PATH="$QT_HOST" -DANDROID_SDK_ROOT="$ANDROID_HOME" -DANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
+              -DQT_ANDROID_DEPLOYMENT_TYPE=Debug \
             && cmake --build build --target apk
           } 2>&1 | tee "$LOGS/sanity-$ABI.log"
           rc="${PIPESTATUS[0]}"
@@ -605,6 +615,7 @@ jobs:
             -DLIB_ARCH="android-$ABI" \
             -DANDROID_SDK_ROOT="$ANDROID_HOME" \
             -DANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
+            -DQT_ANDROID_DEPLOYMENT_TYPE=Debug \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DMUSE_COMPILE_USE_UNITY=OFF \
@@ -644,8 +655,52 @@ jobs:
           rc="${PIPESTATUS[0]}"
           echo "$rc" > "$LOGS/apk-$ABI.rc"
           mkdir -p "$GITHUB_WORKSPACE/audacity-apk"
-          find "build/probe-$ABI" -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/audacity-apk/audacity-$ABI.apk" \; 2>/dev/null
+          find "build/probe-$ABI" -name '*.apk' -printf '%s bytes  %p\n' | tee "$LOGS/apk-files-$ABI.txt"
+          # Debug one first, then anything not called unsigned, then whatever is left.
+          APK="$(find "build/probe-$ABI" -name '*.apk' | grep -E 'debug' | head -1)"
+          [ -n "$APK" ] || APK="$(find "build/probe-$ABI" -name '*.apk' | grep -v unsigned | head -1)"
+          [ -n "$APK" ] || APK="$(find "build/probe-$ABI" -name '*.apk' | head -1)"
+          if [ -n "$APK" ]; then cp "$APK" "$GITHUB_WORKSPACE/audacity-apk/audacity-$ABI.apk"; echo "picked $APK"; fi
           exit "$rc"
+
+      - name: Check and, if needed, sign the APK
+        if: inputs.build == 'on' && inputs.apk == 'on' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set +e
+          APK="$GITHUB_WORKSPACE/audacity-apk/audacity-$ABI.apk"
+          CHK="$LOGS/apk-check-$ABI.log"
+          [ -f "$APK" ] || { echo "no APK to check" | tee "$CHK"; exit 1; }
+          BT="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          {
+            echo "build-tools: $BT"
+            echo "== apksigner verify (before)"
+            "$BT/apksigner" verify --verbose --print-certs "$APK" 2>&1 | head -12
+          } > "$CHK" 2>&1
+          if ! "$BT/apksigner" verify "$APK" > /dev/null 2>&1; then
+            echo "== no valid signature, signing with the debug key" >> "$CHK"
+            mkdir -p "$HOME/.android"
+            if [ ! -f "$HOME/.android/debug.keystore" ]; then
+              keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey \
+                -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >> "$CHK" 2>&1
+            fi
+            "$BT/zipalign" -f -p 4 "$APK" "$APK.aligned" >> "$CHK" 2>&1 \
+              && "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey \
+                   --out "$APK.signed" "$APK.aligned" >> "$CHK" 2>&1 \
+              && mv -f "$APK.signed" "$APK"
+            rm -f "$APK.aligned" "$APK.signed.idsig" "$APK.idsig"
+            {
+              echo "== apksigner verify (after signing)"
+              "$BT/apksigner" verify --verbose --print-certs "$APK" 2>&1 | head -12
+            } >> "$CHK" 2>&1
+          fi
+          {
+            echo "== manifest summary"
+            "$BT/aapt2" dump badging "$APK" 2>&1 | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|launchable-activity|application-label:)" | cut -c1-200 | head -10
+            echo "== native libraries inside the APK"
+            unzip -l "$APK" | awk '{print $1"  "$4}' | grep -E ' lib/' | head -80
+          } >> "$CHK" 2>&1
+          "$BT/apksigner" verify "$APK" > /dev/null 2>&1
 
       - name: Summary
         if: always()
@@ -747,6 +802,13 @@ jobs:
               echo "Missing headers (count, header):"
               echo '```'
               grep -o "fatal error: '[^']*' file not found" "$B" | sort | uniq -c | sort -rn | head -20
+              echo '```'
+            fi
+            if [ -f "$LOGS/apk-check-$ABI.log" ]; then
+              echo "### APK check"
+              echo '```'
+              [ -f "$LOGS/apk-files-$ABI.txt" ] && cat "$LOGS/apk-files-$ABI.txt"
+              cut -c1-170 "$LOGS/apk-check-$ABI.log"
               echo '```'
             fi
             if [ -f "$LOGS/apk-$ABI.log" ]; then
