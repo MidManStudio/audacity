@@ -443,7 +443,40 @@ elseif(OS_IS_WASM)
 # Android
 ###########################################
 elseif(OS_IS_ANDROID)
-    # Qt builds the app library and the APK, nothing to install here
+    # Qt builds the app library and the APK, nothing to install here.
+    # androiddeployqt only packs the Qt libraries it finds itself, so the dependency libraries
+    # libaudacity links against (ogg, portaudio, wx, ...) go in through QT_ANDROID_EXTRA_LIBS.
+    # Without them the loader fails on the first System.loadLibrary and the app dies on start.
+    get_property(_au_consumed GLOBAL PROPERTY EXTDEPS_CONSUMED)
+    list(REMOVE_DUPLICATES _au_consumed)
+    set(_au_android_libs "")
+    foreach(_dep IN LISTS _au_consumed)
+        get_property(_dep_bundle GLOBAL PROPERTY ${_dep}_INSTALL_LIBRARIES)
+        file(GLOB _dep_glob "${FETCHCONTENT_BASE_DIR}/${_dep}/lib/*.so")
+        foreach(_lib IN LISTS _dep_bundle _dep_glob)
+            get_filename_component(_lib_name "${_lib}" NAME)
+            # Only plain lib*.so names are accepted, and libz.so comes with Android.
+            if (NOT _lib_name MATCHES "^lib.*\\.so$" OR _lib_name STREQUAL "libz.so" OR NOT EXISTS "${_lib}")
+                continue()
+            endif()
+            # An alias of a library that is packed under its own name would load a second copy.
+            if (IS_SYMLINK "${_lib}")
+                file(REAL_PATH "${_lib}" _lib_real)
+                get_filename_component(_lib_real_name "${_lib_real}" NAME)
+                if (_lib_real_name MATCHES "^lib.*\\.so$")
+                    continue()
+                endif()
+            endif()
+            list(APPEND _au_android_libs "${_lib}")
+        endforeach()
+    endforeach()
+    list(REMOVE_DUPLICATES _au_android_libs)
+    set_property(TARGET ${EXECUTABLE_NAME} APPEND PROPERTY QT_ANDROID_EXTRA_LIBS ${_au_android_libs})
+    list(LENGTH _au_android_libs _au_android_libs_count)
+    message(STATUS "Android: ${_au_android_libs_count} dependency libraries go into the APK")
+    foreach(_lib IN LISTS _au_android_libs)
+        message(STATUS "Android extra lib: ${_lib}")
+    endforeach()
 
 else()
     message(FATAL_ERROR "Unsupported Platform: ${CMAKE_HOST_SYSTEM_NAME}")
